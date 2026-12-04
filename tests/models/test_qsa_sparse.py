@@ -12,6 +12,7 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx.utils import tree_flatten
 
+from mlx_lm.generate import maybe_quantize_kv_cache
 from mlx_lm.kernels import sparse_attention
 from mlx_lm.models import qwen4_exp
 from mlx_lm.models.cache import (
@@ -275,8 +276,9 @@ class TestQSASparse(unittest.TestCase):
 
     def test_dispatch(self):
         # Prefill below sparse_prefill_min_context and batch prefill use the masked
-        # path; decode always reads the picked keys. Training and a hand-built quantized
-        # cache use the masked path, with the outputs of sparse_attention=False.
+        # path; decode always reads the picked keys. Training uses the masked path, with
+        # the outputs of sparse_attention=False. A hand-built quantized cache also reads
+        # only the picked keys, close to the masked path over the same cache.
         args = qwen4_exp.ModelArgs(model_type="qwen4_exp", text_config=TEXT_CONFIG)
         self.assertTrue(args.text.sparse_attention)
         self.assertEqual(args.text.sparse_prefill_min_context, 32768)
@@ -364,9 +366,43 @@ class TestQSASparse(unittest.TestCase):
                     out += [model(ids[:, i : i + 1], cache=cache) for i in range(6, 12)]
                     out.append(model(ids[:, 12:], cache=cache))
                 # Past the budget: 4 decode steps and the last chunk.
-                self.assertEqual(counts(), (0, 5), device)
+                self.assertEqual(counts(), (5, 0) if sparse else (0, 5), device)
                 outs.append(mx.concatenate(out, axis=1))
-            self.assertTrue(mx.array_equal(*outs), device)
+            # The gather sums in another order than the masked SDPA.
+            self.assertTrue(mx.allclose(*outs, atol=1e-4), device)
+
+    def test_quantized_cache(self):
+        # maybe_quantize_kv_cache converts the attention cache of each QSA layer at 4
+        # bits and keeps the indexer cache, whose buffers the indexer reads directly.
+        # Prefill and decode then read only the picked keys, close to the masked path.
+        for device in self.devices():
+            mx.set_default_device(device)
+            ids = mx.random.randint(2, 256, (1, 40), key=mx.random.key(11))
+            chunks = [(0, 12)] + [(i, i + 1) for i in range(12, 20)] + [(20, 40)]
+            outs = []
+            for sparse in (True, False):
+                model = model_for(
+                    mx.float32,
+                    sparse_attention=sparse,
+                    sparse_prefill_min_context=0,
+                )
+                cache = make_prompt_cache(model)
+                out = []
+                with count_paths() as counts:
+                    for s, e in chunks:
+                        out.append(model(ids[:, s:e], cache=cache))
+                        maybe_quantize_kv_cache(
+                            cache, quantized_kv_start=0, kv_group_size=32, kv_bits=4
+                        )
+                # All past the budget: the first chunk, 8 decode steps, the last chunk.
+                self.assertEqual(counts(), (10, 0) if sparse else (0, 10), device)
+                qsa = [c for c in cache if isinstance(c, CacheList)]
+                self.assertEqual(len(qsa), 1, device)
+                self.assertIsInstance(qsa[0][0], QuantizedKVCache, device)
+                self.assertEqual((qsa[0][0].bits, qsa[0][0].group_size), (4, 32))
+                self.assertIsInstance(qsa[0][1], KVCache, device)
+                outs.append(mx.concatenate(out, axis=1))
+            self.assertTrue(mx.allclose(*outs, atol=1e-4), device)
 
     def test_padded_rows_match_alone(self):
         # A padded row of a batch matches the same row alone: left padding (a fresh

@@ -801,11 +801,33 @@ class ChunkedKVCache(_BaseCache):
 
 
 class CacheList(_BaseCache):
-    def __init__(self, *caches):
+    def __init__(self, *caches, quantizable=()):
         self.caches = caches
+        # Positions of the caches that `to_quantized` converts. Some models read
+        # their sub-caches' raw buffers, so a model opts in per position and by
+        # default a CacheList is never quantized.
+        self.quantizable = tuple(quantizable)
 
     def __getitem__(self, idx):
         return self.caches[idx]
+
+    @property
+    def offset(self):
+        return max((getattr(c, "offset", 0) for c in self.caches), default=0)
+
+    def to_quantized(self, group_size: int = 64, bits: int = 4):
+        quantizable = getattr(self, "quantizable", ())
+        caches = tuple(
+            (
+                c.to_quantized(group_size=group_size, bits=bits)
+                if i in quantizable and hasattr(c, "to_quantized")
+                else c
+            )
+            for i, c in enumerate(self.caches)
+        )
+        if all(a is b for a, b in zip(caches, self.caches)):
+            return self
+        return CacheList(*caches, quantizable=quantizable)
 
     def is_trimmable(self):
         return all(c.is_trimmable() for c in self.caches)
@@ -844,10 +866,14 @@ class CacheList(_BaseCache):
             caches[0].caches[i].merge([c.caches[i] for c in caches])
             for i in range(len(caches[0].caches))
         )
+        cache.quantizable = getattr(caches[0], "quantizable", ())
         return cache
 
     def extract(self, idx):
-        return CacheList(*(c.extract(idx) for c in self.caches))
+        return CacheList(
+            *(c.extract(idx) for c in self.caches),
+            quantizable=getattr(self, "quantizable", ()),
+        )
 
     def prepare(self, **kwargs):
         for c in self.caches:

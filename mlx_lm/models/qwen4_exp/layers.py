@@ -316,6 +316,16 @@ def _key_mask(tok: mx.array, valid: mx.array, kv_len: int) -> mx.array:
     return mx.put_along_axis(keep, tok, mx.array(True), axis=-1)[:, None, :, :kv_len]
 
 
+def _take_rows(buf: Any, take: Any, quant: tuple[int, int] | None) -> mx.array:
+    """Rows of a cache buffer picked by `take`. A quantized buffer is (packed,
+    scales, biases): take the same rows of each and dequantize only those."""
+    if quant is None:
+        return take(buf)
+    group_size, bits = quant
+    w, scales, biases = (take(x) for x in buf)
+    return mx.dequantize(w, scales, biases, group_size=group_size, bits=bits)
+
+
 class Attention(nn.Module):
     def __init__(self, args: TextArgs):
         super().__init__()
@@ -366,8 +376,9 @@ class Attention(nn.Module):
             k, v = kv_cache.update_and_fetch(k, v)
 
         selection = self.indexer(x, idx_cache)
-        # A hand-built quantized cache gives (packed keys, scales, biases) and uses
-        # the masked path (quantized SDPA).
+        # A quantized cache gives (packed keys, scales, biases). The sparse path
+        # gathers the picked rows of each and dequantizes only those; the masked
+        # path uses quantized SDPA.
         quantized = hasattr(kv_cache, "bits")
         kv_len = (k[0] if quantized else k).shape[2]
         # Decode always reads only the picked keys. Sparse prefill supports one sequence;
@@ -376,7 +387,6 @@ class Attention(nn.Module):
             selection is not None
             and self.sparse_attention
             and not self.training
-            and not quantized
             and (S == 1 or (B == 1 and kv_len >= self._min_context(q, k, v)))
         )
 
@@ -385,16 +395,20 @@ class Attention(nn.Module):
             keys, values = (
                 (kv_cache.keys, kv_cache.values) if kv_cache is not None else (k, v)
             )
-            out = self._sparse_attention(q, keys, values, *selection)
+            quant = (kv_cache.group_size, kv_cache.bits) if quantized else None
+            out = self._sparse_attention(q, keys, values, *selection, quant=quant)
         else:
             if selection is not None:
                 # The selection is causal and has no padding: it replaces `mask`.
                 mask = _key_mask(*selection, kv_len)
             elif kv_cache is not None:
                 # Nothing reads the indexer cache: keep its graph from growing.
-                kv_cache.keys = mx.depends(
-                    kv_cache.keys, (idx_cache.keys, idx_cache.values)
-                )
+                deps = (idx_cache.keys, idx_cache.values)
+                if quantized:
+                    keys = mx.depends(list(kv_cache.keys), deps)
+                    kv_cache.keys = type(kv_cache.keys)(keys)
+                else:
+                    kv_cache.keys = mx.depends(kv_cache.keys, deps)
             out = scaled_dot_product_attention(
                 q, k, v, cache=kv_cache, scale=self.scale, mask=mask
             )
@@ -404,14 +418,22 @@ class Attention(nn.Module):
     def _sparse_attention(
         self,
         q: mx.array,
-        keys: mx.array,
-        values: mx.array,
+        keys: Any,
+        values: Any,
         tok: mx.array,
         valid: mx.array,
+        quant: tuple[int, int] | None = None,
     ) -> mx.array:
         """Attention of each query over its selected key positions only: one Metal
-        kernel at prefill if it supports the inputs, else gather + SDPA."""
-        if q.shape[2] > 1 and self.sparse_prefill_fused and not self.training:
+        kernel at prefill if it supports the inputs, else gather + SDPA. With `quant`
+        (group size, bits) the buffers are quantized and the gather dequantizes only
+        the picked rows; the kernel takes no quantized buffers."""
+        if (
+            q.shape[2] > 1
+            and self.sparse_prefill_fused
+            and not self.training
+            and quant is None
+        ):
             idx = mx.where(valid, tok, -1).squeeze(0)  # the kernel skips -1
             out = sparse_attention.indexed_attention(
                 q.squeeze(0), keys.squeeze(0), values.squeeze(0), idx, self.scale
@@ -422,11 +444,15 @@ class Attention(nn.Module):
         if S == 1:
             # Copy whole rows of the flat [B * kv_heads * T, D] buffers: (b, g, t) is
             # row (b * kv_heads + g) * T + t. Faster than take_along_axis for B > 1.
-            T = keys.shape[2]
+            T = (keys[0] if quant else keys).shape[2]
             first = mx.arange(0, B * self.n_kv_heads * T, T).reshape(B, -1, 1)
             rows = first + tok[:, :1]
-            k = mx.take(keys.reshape(-1, keys.shape[-1]), rows, axis=0)
-            v = mx.take(values.reshape(-1, values.shape[-1]), rows, axis=0)
+
+            def take(x):
+                return mx.take(x.reshape(-1, x.shape[-1]), rows, axis=0)
+
+            k = _take_rows(keys, take, quant)
+            v = _take_rows(values, take, quant)
             return mx.fast.scaled_dot_product_attention(
                 q, k, v, scale=self.scale, mask=valid[:, None]
             )
@@ -443,8 +469,12 @@ class Attention(nn.Module):
             mask = valid[0, s0:s1, None, None]
             out = []
             for g in range(self.n_kv_heads):
-                k = mx.take(keys[0, g], idx, axis=0)[:, None]
-                v = mx.take(values[0, g], idx, axis=0)[:, None]
+
+                def take(x, g=g, idx=idx):
+                    return mx.take(x[0, g], idx, axis=0)[:, None]
+
+                k = _take_rows(keys, take, quant)
+                v = _take_rows(values, take, quant)
                 qg = q[0, g * G : (g + 1) * G, s0:s1].transpose(1, 0, 2)[:, None]
                 out.append(
                     mx.fast.scaled_dot_product_attention(
@@ -460,6 +490,7 @@ class Attention(nn.Module):
         if (
             self.sparse_prefill_fused
             and not self.training
+            and isinstance(k, mx.array)
             and sparse_attention.supports(
                 self.n_heads,
                 self.head_dim,

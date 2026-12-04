@@ -97,7 +97,9 @@ class Model(nn.Module):
         caches = []
         for layer in self.layers:
             if layer.layer_type == "full_attention":
-                caches.append(CacheList(KVCache(), KVCache()))
+                # The attention keys and values, then the indexer keys. Only the
+                # first is quantized: the indexer reads its own buffers directly.
+                caches.append(CacheList(KVCache(), KVCache(), quantizable=(0,)))
             else:
                 # The deltanet conv and recurrent state; a PLE layer adds its
                 # conv state and n-gram context.

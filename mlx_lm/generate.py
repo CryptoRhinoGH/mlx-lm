@@ -313,12 +313,30 @@ class GenerationResponse:
     finish_reason: Optional[str] = None
 
 
+_warned_kv_bits = False
+
+
+def _is_quantized(c) -> bool:
+    return hasattr(c, "bits") or any(map(_is_quantized, getattr(c, "caches", ())))
+
+
 def maybe_quantize_kv_cache(prompt_cache, quantized_kv_start, kv_group_size, kv_bits):
+    global _warned_kv_bits
     if kv_bits is None:
         return
     for e, c in enumerate(prompt_cache):
         if hasattr(c, "to_quantized") and c.offset >= quantized_kv_start:
             prompt_cache[e] = c.to_quantized(group_size=kv_group_size, bits=kv_bits)
+    if (
+        not _warned_kv_bits
+        and not any(map(_is_quantized, prompt_cache))
+        and any(getattr(c, "offset", 0) >= quantized_kv_start for c in prompt_cache)
+    ):
+        _warned_kv_bits = True
+        print(
+            f"[WARNING] kv_bits={kv_bits} was requested, but none of this model's "
+            "caches support quantization. The KV cache stays at full precision."
+        )
 
 
 def generate_step(

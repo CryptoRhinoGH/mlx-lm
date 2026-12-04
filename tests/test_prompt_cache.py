@@ -4,11 +4,13 @@ import copy
 import io
 import os
 import tempfile
+import importlib
 import unittest
+from unittest.mock import patch
 
 import mlx.core as mx
 
-from mlx_lm.generate import generate_step
+from mlx_lm.generate import generate_step, maybe_quantize_kv_cache
 from mlx_lm.layers.attention import create_attention_mask, create_causal_mask
 from mlx_lm.models.cache import (
     ArraysCache,
@@ -364,6 +366,44 @@ class TestPromptCache(unittest.TestCase):
             i += 1
             self.assertEqual(tok, toks[i])
             self.assertTrue(mx.allclose(logits, all_logits[i], rtol=4e-2))
+
+    def test_cache_list_to_quantized(self):
+        # Only the positions a model opts in to are quantized; the others keep their
+        # buffers. A CacheList without opt-in stays at full precision, and asking for
+        # kv_bits then prints one warning.
+        gen = importlib.import_module("mlx_lm.generate")
+        k = mx.zeros((1, 2, 8, 64))
+
+        def filled(*caches, **kwargs):
+            c = CacheList(*caches, **kwargs)
+            for sub in c.caches:
+                sub.update_and_fetch(k, k)
+            return c
+
+        c = filled(KVCache(), KVCache(), quantizable=(0,))
+        self.assertEqual(c.offset, 8)
+        q = c.to_quantized(group_size=64, bits=4)
+        self.assertIsInstance(q[0], QuantizedKVCache)
+        self.assertEqual(q[0].bits, 4)
+        self.assertIsInstance(q[1], KVCache)
+        self.assertIs(q.to_quantized(group_size=64, bits=4), q)
+
+        with (
+            patch.object(gen, "_warned_kv_bits", False),
+            patch("builtins.print") as printed,
+        ):
+            cache = [filled(KVCache(), KVCache(), quantizable=(0,))]
+            for _ in range(2):
+                maybe_quantize_kv_cache(cache, 0, 64, 4)
+            printed.assert_not_called()
+            self.assertIsInstance(cache[0][0], QuantizedKVCache)
+
+            cache = [filled(KVCache(), KVCache())]
+            for _ in range(3):
+                maybe_quantize_kv_cache(cache, 0, 64, 4)
+            printed.assert_called_once()
+            self.assertIsInstance(cache[0][0], KVCache)
+            self.assertIsInstance(cache[0][1], KVCache)
 
     def test_cache_list(self):
         c = CacheList(KVCache(), KVCache())
