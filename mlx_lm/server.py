@@ -557,10 +557,9 @@ class ThinkingBudget:
             return logits
         token = self.close[self.forced]
         self.forced += 1
+        # Keep the logits' shape: only the forced token stays possible.
         keep = mx.arange(logits.shape[-1]) == token
-        return mx.where(
-            keep, mx.array(0.0, logits.dtype), mx.array(-mx.inf, logits.dtype)
-        )
+        return mx.where(keep, mx.zeros_like(logits), mx.full(logits.shape, -mx.inf, logits.dtype))
 
 
 def _make_logits_processors(args, tokenizer=None, initial_state=None):
