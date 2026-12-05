@@ -286,6 +286,7 @@ class LogitsProcessorArguments:
     presence_context_size: int
     frequency_penalty: float
     frequency_context_size: int
+    thinking_budget: Optional[int] = None
 
 
 @dataclass
@@ -514,8 +515,56 @@ def _make_sampler(args, tokenizer):
     )
 
 
-def _make_logits_processors(args):
-    return make_logits_processors(
+class ThinkingBudget:
+    """Ends the reasoning after `budget` generated tokens.
+
+    Past the budget, the next tokens are forced to a short closing note and the
+    think-end token, so the model answers instead of thinking until max_tokens.
+    It does nothing once the model ends its reasoning itself.
+    """
+
+    CLOSING = "\n\nI have thought about this enough. Time to act on it.\n"
+
+    def __init__(self, budget: int, tokenizer):
+        self.budget = budget
+        self.end = list(tokenizer._think_end_tokens)
+        self.close = tokenizer.encode(self.CLOSING, add_special_tokens=False)
+        self.close += self.end
+        self.calls = 0
+        self.generated = 0
+        self.tail = []
+        self.forced = 0
+        self.done = False
+
+    def __call__(self, tokens, logits):
+        if self.done:
+            return logits
+        if self.forced == 0:
+            # From the second call on, the last token is the one just generated.
+            if self.calls > 0:
+                self.generated += 1
+                self.tail = (self.tail + [int(tokens.reshape(-1)[-1].item())])[
+                    -len(self.end) :
+                ]
+                if self.tail == self.end:
+                    self.done = True
+                    return logits
+            self.calls += 1
+            if self.generated < self.budget:
+                return logits
+        if self.forced >= len(self.close):
+            self.done = True
+            return logits
+        token = self.close[self.forced]
+        self.forced += 1
+        keep = mx.arange(logits.shape[-1]) == token
+        return mx.where(
+            keep, mx.array(0.0, logits.dtype), mx.array(-mx.inf, logits.dtype)
+        )
+
+
+def _make_logits_processors(args, tokenizer=None, initial_state=None):
+    processors = make_logits_processors(
         args.logits.logit_bias,
         args.logits.repetition_penalty,
         args.logits.repetition_context_size,
@@ -524,6 +573,15 @@ def _make_logits_processors(args):
         args.logits.frequency_penalty,
         args.logits.frequency_context_size,
     )
+    budget = args.logits.thinking_budget
+    if (
+        budget
+        and tokenizer is not None
+        and tokenizer.has_thinking
+        and initial_state == "reasoning"
+    ):
+        processors.append(ThinkingBudget(budget, tokenizer))
+    return processors
 
 
 def _format_top_logprobs(logprobs, top_n, tokenizer) -> Tuple[Dict[str, Any]]:
@@ -867,7 +925,11 @@ class ResponseGenerator:
                         caches=[cache],
                         all_tokens=[prompt[:prompt_cache_count]],
                         samplers=[_make_sampler(args, current_tokenizer)],
-                        logits_processors=[_make_logits_processors(args)],
+                        logits_processors=[
+                            _make_logits_processors(
+                                args, current_tokenizer, initial_state
+                            )
+                        ],
                     )
                     batch_results[uid] = {
                         "ctx": ctx,
@@ -1086,7 +1148,9 @@ class ResponseGenerator:
 
             # Make the sampler and logit processor
             sampler = _make_sampler(args, tokenizer)
-            logits_processors = _make_logits_processors(args)
+            logits_processors = _make_logits_processors(
+                args, tokenizer, initial_state
+            )
 
             # Load the KV cache
             self._log_cache_stats()
@@ -1348,6 +1412,9 @@ class APIHandler(BaseHTTPRequestHandler):
         self.seed = self.body.get("seed", None)
         self.stop = self.body.get("stop", None)
         self.chat_template_kwargs = self.body.get("chat_template_kwargs")
+        self.thinking_budget = self.body.get(
+            "thinking_budget", self.response_generator.cli_args.thinking_budget
+        )
         try:
             self.validate_model_parameters()
         except ValueError as e:
@@ -1573,6 +1640,7 @@ class APIHandler(BaseHTTPRequestHandler):
                 presence_context_size=self.presence_context_size,
                 frequency_penalty=self.frequency_penalty,
                 frequency_context_size=self.frequency_context_size,
+                thinking_budget=self.thinking_budget,
             ),
             stop_words=stop_words,
             max_tokens=self.max_tokens,
@@ -2018,6 +2086,14 @@ def main():
         type=int,
         default=512,
         help="Default maximum number of tokens to generate (default: 512)",
+    )
+    parser.add_argument(
+        "--thinking-budget",
+        type=int,
+        default=None,
+        help="Default maximum number of reasoning tokens before the model is "
+        "made to end its thinking and answer (default: no limit). Requests "
+        "can override it with `thinking_budget`; 0 means no limit.",
     )
     parser.add_argument(
         "--chat-template-args",
